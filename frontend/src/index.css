@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.markdown-body table {
+  @apply w-full border-collapse my-3 text-sm;
+}
+.markdown-body th,
+.markdown-body td {
+  @apply border border-slate-300 px-2.5 py-1.5 text-left;
+}
+.markdown-body th {
+  @apply bg-slate-100 font-semibold;
+}
+.markdown-body p {
+  @apply mb-2 last:mb-0 leading-relaxed;
+}
+.markdown-body ul {
+  @apply list-disc pl-5 mb-2 space-y-1;
+}

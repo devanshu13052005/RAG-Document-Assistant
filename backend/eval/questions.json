@@ -1,0 +1,179 @@
+[
+  {
+    "id": 1,
+    "question": "What is the current retention money percentage under clause 4.12.3?",
+    "expected_doc": "Circular 06 - Retention Money 2025 Amendment",
+    "expected_page": 1,
+    "user": "headoffice"
+  },
+  {
+    "id": 2,
+    "question": "What was the retention money percentage as on 2024-08-01?",
+    "expected_doc": "Circular 01 - Retention Money Amendment",
+    "expected_page": 1,
+    "user": "headoffice",
+    "as_on_date": "2024-08-01"
+  },
+  {
+    "id": 3,
+    "question": "What was the original retention money clause as on 2024-03-01?",
+    "expected_doc": "Contract Conditions",
+    "expected_page": 1,
+    "user": "headoffice",
+    "as_on_date": "2024-03-01"
+  },
+  {
+    "id": 4,
+    "question": "What are the normal site working hours under clause 6.2.1?",
+    "expected_doc": "Contract Conditions",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 5,
+    "question": "Within how many days must the contractor submit an EOT notice under clause 8.4.2?",
+    "expected_doc": "Circular 03 - EOT Notice Amendment",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 6,
+    "question": "What is the amended Defect Liability Period for bituminous stretches under clause 10.1.5?",
+    "expected_doc": "Circular 04 - DLP Extension Amendment",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 7,
+    "question": "What does clause 13.3 say about the Variation Procedure?",
+    "expected_doc": "Contract Conditions",
+    "expected_page": 3,
+    "user": "headoffice"
+  },
+  {
+    "id": 8,
+    "question": "What is the mobilization advance percentage under clause 14.2.1?",
+    "expected_doc": "Contract Conditions",
+    "expected_page": 3,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 9,
+    "question": "What is the daily rate and cap for Liquidated Damages in clause 16.4.1?",
+    "expected_doc": "Contract Conditions",
+    "expected_page": 4,
+    "user": "headoffice"
+  },
+  {
+    "id": 10,
+    "question": "What is the minimum compaction requirement for embankment fill in clause 305.3?",
+    "expected_doc": "Technical Specifications",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 11,
+    "question": "What is the minimum soaked CBR and MDD for subgrade in clause 305.4?",
+    "expected_doc": "Technical Specifications",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 12,
+    "question": "What is the compacted thickness and Plasticity Index limit for GSB in clause 401.2?",
+    "expected_doc": "Technical Specifications",
+    "expected_page": 2,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 13,
+    "question": "What is the latest WMM field compaction requirement under clause 406.3?",
+    "expected_doc": "Circular 05 - WMM Compaction Amendment",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 14,
+    "question": "What is the updated DBM laying temperature and bitumen grade under clause 505.4?",
+    "expected_doc": "Circular 02 - DBM Temperature Amendment",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 15,
+    "question": "What is the compacted thickness and bitumen grade for BC in clause 507.2?",
+    "expected_doc": "Technical Specifications",
+    "expected_page": 3,
+    "user": "headoffice"
+  },
+  {
+    "id": 16,
+    "question": "What diameter cores are extracted for bituminous layers under clause 903.1?",
+    "expected_doc": "Technical Specifications",
+    "expected_page": 4,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 17,
+    "question": "What is the mandatory quality test frequency for WMM layer in the Quality Control Manual?",
+    "expected_doc": "Quality Control Manual",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 18,
+    "question": "What is the field test frequency for DBM binder content and core density?",
+    "expected_doc": "Quality Control Manual",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 19,
+    "question": "What is the maximum undulation tolerance under a 3m straight edge for BC surface?",
+    "expected_doc": "Quality Control Manual",
+    "expected_page": 2,
+    "user": "headoffice"
+  },
+  {
+    "id": 20,
+    "question": "What is the longitudinal profile tolerance for GSB in Table 5.1?",
+    "expected_doc": "Quality Control Manual",
+    "expected_page": 2,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 21,
+    "question": "When will the 132kV high-tension tower shifting in PKG-1 finish and what is the quarry royalty settlement?",
+    "expected_doc": "MoM 01 - PKG-1 Land & Utility Review",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 22,
+    "question": "What pile load test is required at chainage 28+400 in PKG-2?",
+    "expected_doc": "MoM 02 - PKG-2 Bridge & Borrow Review",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 23,
+    "question": "How many dewatering pumps must each contractor keep ready for monsoon preparedness?",
+    "expected_doc": "MoM 03 - Monsoon Preparedness",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 24,
+    "question": "How often must the Hot Mix Plant calibration certificate be renewed and what is the weighbridge tolerance?",
+    "expected_doc": "Scanned Site Directives (OCR)",
+    "expected_page": 1,
+    "user": "headoffice"
+  },
+  {
+    "id": 25,
+    "question": "What minimum lux lighting and barricade spacing are required for night paving on toll plaza approaches?",
+    "expected_doc": "Scanned Site Directives (OCR)",
+    "expected_page": 2,
+    "user": "headoffice"
+  }
+]
