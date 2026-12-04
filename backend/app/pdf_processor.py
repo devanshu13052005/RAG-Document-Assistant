@@ -2,14 +2,14 @@ import io
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 from PIL import Image
 
-from app.db import db_session, delete_doc_chunks
+from app.structure import Line, Paragraph, ROOT, StructureParser, heading_path, is_list_item, node_numbers, remove_page_furniture
 
 # In documents a clause number starts a line ("13.3 Variation") or follows "Clause"/"Cl."/"Para".
 # This skips ratios and measurements like 0.45, 2.5%, or 2.5 mm.
@@ -32,6 +32,12 @@ class ExtractedChunk:
     chunk_type: str  # "text" | "table" | "ocr"
     clause_numbers: List[str]
     content: str
+    node_ord: int = 0                      # structural unit this chunk belongs to (0 = document root)
+    node_number: Optional[str] = None      # e.g. "4.12.3"
+    node_numbers: List[str] = field(default_factory=list)  # the unit and its numbered ancestors
+    heading_path: str = ""                 # "4 The Contractor › 4.12 Retention Money › 4.12.3"
+    part_no: int = 1                       # parts of one unit (split at page breaks / size)
+    part_count: int = 1
 
 
 def _unique(matches) -> List[str]:
@@ -84,17 +90,24 @@ def run_ocr_on_image(img: Image.Image) -> str:
     return "\n".join(lines).strip()
 
 
-def _format_table_markdown(rows: List[List[Optional[str]]]) -> str:
+def _clean_table_rows(rows: List[List[Optional[str]]]) -> List[List[str]]:
+    """Normalise cell whitespace, drop empty rows, pad to a rectangle."""
     cleaned_rows = []
     for row in rows:
         cleaned = [re.sub(r"\s+", " ", (cell or "")).strip() for cell in row]
         if any(cleaned):
             cleaned_rows.append(cleaned)
     if not cleaned_rows:
-        return ""
-
+        return []
     col_count = max(len(r) for r in cleaned_rows)
-    padded = [r + [""] * (col_count - len(r)) for r in cleaned_rows]
+    return [r + [""] * (col_count - len(r)) for r in cleaned_rows]
+
+
+def _format_table_markdown(rows: List[List[Optional[str]]]) -> str:
+    padded = _clean_table_rows(rows)
+    if not padded:
+        return ""
+    col_count = len(padded[0])
 
     header = "| " + " | ".join(padded[0]) + " |"
     sep = "| " + " | ".join(["---"] * col_count) + " |"
@@ -156,17 +169,129 @@ def chunk_prose(text: str, max_chars: int = 750, overlap: int = 120) -> List[str
     return chunks
 
 
-def extract_pdf_chunks(pdf_path: Path) -> Tuple[int, List[ExtractedChunk]]:
-    """Extract text, intact tables, and OCR from image-only pages with page numbers."""
+# --- tables that continue across pages -----------------------------------------------
+# A table that runs onto the next page often has no header row there. Without the column
+# names, the page-2 chunk is a bag of numbers: it retrieves badly and cannot be answered
+# from "the right row and column". We detect the continuation and copy the header (and
+# caption) from the previous page. The chunk still belongs to, and cites, its own page.
+
+CONTINUATION_PREV_BOTTOM = 0.60   # previous table must end in the lower 40% of its page
+CONTINUATION_TOP = 0.35           # continuation must start in the top 35% of the page
+CONTINUATION_MAX_TEXT_ABOVE = 200  # only page furniture (running heading) may sit above it
+_DIGIT_RE = re.compile(r"\d")
+
+
+def _norm_row(row: List[str]) -> List[str]:
+    return [c.casefold().strip() for c in row]
+
+
+def _looks_like_header(row: List[str], data_rows: List[List[str]]) -> bool:
+    """A header row has no numbers while the data rows do. If the data rows have no numbers
+    either, we cannot tell, and treat the row as data (prefer adding column names)."""
+    if any(_DIGIT_RE.search(c) for c in row):
+        return False
+    return any(_DIGIT_RE.search(c) for r in data_rows for c in r)
+
+
+def _continuation_of(prev: Optional[dict], rows: List[List[str]], rect, page_rect, text_above: str) -> Optional[dict]:
+    """Return the previous page's table if `rows` (the first table on this page) continues it."""
+    if not prev or not rows:
+        return None
+    if len(rows[0]) != prev["cols"]:
+        return None
+    if rect.y0 > page_rect.height * CONTINUATION_TOP or len(text_above) > CONTINUATION_MAX_TEXT_ABOVE:
+        return None
+    if _norm_row(rows[0]) == _norm_row(prev["header"]):
+        return prev  # header repeated on this page
+    if _looks_like_header(rows[0], rows[1:] + prev["data"]):
+        return None  # a new table with its own header
+    return prev
+
+
+@dataclass
+class ExtractedNode:
+    ord: int
+    parent_ord: Optional[int]
+    level: int
+    kind: str
+    number: Optional[str]
+    heading: str
+    path: str
+    start_page: int
+    end_page: int
+
+
+@dataclass
+class ExtractedDocument:
+    page_count: int
+    chunks: List[ExtractedChunk]
+    nodes: List[ExtractedNode]
+
+
+LEAF_MAX_CHARS = 1200      # a numbered unit longer than this is split at paragraph / list-item boundaries
+UNSTRUCTURED_MAX_CHARS = 750
+
+
+def _page_lines(page, page_num: int, skip_boxes: List[fitz.Rect], block_base: int) -> List[Line]:
+    lines = []
+    data = page.get_text("dict")
+    for b_i, block in enumerate(data.get("blocks", [])):
+        if block.get("type") != 0:
+            continue
+        for ln in block.get("lines", []):
+            spans = [s for s in ln.get("spans", []) if s.get("text", "").strip()]
+            if not spans:
+                continue
+            rect = fitz.Rect(ln["bbox"])
+            if skip_boxes and _rect_overlaps_any(rect, skip_boxes):
+                continue
+            text = "".join(s["text"] for s in ln["spans"]).strip()
+            chars = sum(len(s["text"]) for s in spans) or 1
+            bold_chars = sum(len(s["text"]) for s in spans if (s.get("flags", 0) & 16) or "bold" in s.get("font", "").lower())
+            size = max(s.get("size", 0) for s in spans)
+            lines.append(Line(page_num, rect.y0, rect.y1, text, size, bold_chars / chars > 0.6, block_base + b_i))
+    lines.sort(key=lambda l: (round(l.y0, 1), l.block))
+    return lines
+
+
+_CAPTION_RE = re.compile(r"^(table|tab\.|schedule of)\s", re.IGNORECASE)
+
+
+def _is_caption(text: str) -> bool:
+    """A table caption: "Table 300-4 ...", or a short line that is not a numbered clause."""
+    text = text.strip()
+    if len(text) >= 160:
+        return False
+    if _CAPTION_RE.match(text):
+        return True
+    return len(text) < 90 and not StructureParser.starts_unit(text)
+
+
+def extract_document(
+    pdf_path: Path, on_page: Optional[Callable[[int, int, bool], None]] = None, title: str = ""
+) -> ExtractedDocument:
+    """Text with fonts, intact tables (headers carried across pages), OCR for image-only
+    pages, then a structure tree and structure-aware chunks.
+
+    Chunks: one per numbered unit's own text (its lead-in before sub-units), split at page
+    breaks (part_no / part_count) and, if longer than LEAF_MAX_CHARS, at paragraph or
+    list-item boundaries. Tables are their own chunks inside the unit they appear in.
+    Documents without numbering fall back to paragraph chunks per page.
+    """
     doc = fitz.open(str(pdf_path))
     page_count = len(doc)
-    all_chunks: List[ExtractedChunk] = []
+    items: List[tuple] = []        # (page, y, kind, payload): kind "line" | "table"
+    page_heights: Dict[int, float] = {}
+    prev_page_table: Optional[dict] = None
+    block_base = 0
 
     try:
         for page_idx in range(page_count):
+            if on_page and page_idx:
+                on_page(page_idx, page_count, False)
             page = doc[page_idx]
             page_num = page_idx + 1
-            chunk_idx = 0
+            page_heights[page_num] = page.rect.height
 
             text_blocks = [
                 (fitz.Rect(b[:4]), (b[4] or "").strip())
@@ -174,140 +299,178 @@ def extract_pdf_chunks(pdf_path: Path) -> Tuple[int, List[ExtractedChunk]]:
                 if b[6] == 0 and (b[4] or "").strip()
             ]
 
-            # 1. Detect tables and keep each table intact in a single chunk (with nearby caption)
             table_boxes: List[fitz.Rect] = []
+            last_table: Optional[dict] = None
             try:
-                tables = page.find_tables()
-                for tbl in tables.tables:
-                    rows = tbl.extract()
+                tables = sorted(page.find_tables().tables, key=lambda t: t.bbox[1])
+                for tbl in tables:
+                    rows = _clean_table_rows(tbl.extract())
+                    if not rows:
+                        continue
+                    tbl_rect = fitz.Rect(tbl.bbox)
+                    captions = [
+                        txt for r, txt in text_blocks
+                        if (tbl_rect.y0 - 65) <= r.y1 <= (tbl_rect.y0 + 6)
+                        and _is_caption(txt)
+                        and not _rect_overlaps_any(r, table_boxes)
+                    ]
+                    caption = captions[-1] if captions else ""
+                    origin = None
+                    if not table_boxes:
+                        text_above = " ".join(t for r, t in text_blocks if r.y1 <= tbl_rect.y0 + 1)
+                        origin = _continuation_of(prev_page_table, rows, tbl_rect, page.rect, text_above)
+                    if origin:
+                        if _norm_row(rows[0]) != _norm_row(origin["header"]):
+                            rows = [origin["header"]] + rows
+                        caption = f"{origin['caption'] or 'Table'} (continued from p. {origin['page']})"
                     md_table = _format_table_markdown(rows)
-                    if md_table and len(md_table) > 20:
-                        tbl_rect = fitz.Rect(tbl.bbox)
-                        table_boxes.append(tbl_rect)
-
-                        # Grab immediate caption/heading line right above the table if present
-                        captions = [
-                            txt for r, txt in text_blocks
-                            if (tbl_rect.y0 - 65) <= r.y1 <= (tbl_rect.y0 + 6)
-                            and len(txt) < 160
-                            and not _rect_overlaps_any(r, table_boxes)
-                        ]
-                        content = f"{captions[-1]}\n{md_table}" if captions else md_table
-
-                        all_chunks.append(
-                            ExtractedChunk(
-                                page_number=page_num,
-                                chunk_index=chunk_idx,
-                                chunk_type="table",
-                                clause_numbers=extract_clause_numbers(content),
-                                content=content,
-                            )
-                        )
-                        chunk_idx += 1
+                    if not md_table or len(md_table) <= 20:
+                        continue
+                    table_boxes.append(tbl_rect)
+                    content = f"{caption}\n{md_table}" if caption else md_table
+                    items.append((page_num, tbl_rect.y0, "table", content))
+                    last_table = {
+                        "cols": len(rows[0]), "header": rows[0], "data": rows[1:6],
+                        "caption": origin["caption"] if origin else caption,
+                        "page": origin["page"] if origin else page_num,
+                        "ends_low": tbl_rect.y1 >= page.rect.height * CONTINUATION_PREV_BOTTOM,
+                    }
             except Exception:
-                # Some malformed PDFs fail table detection; fall back to plain text
-                pass
+                pass  # malformed PDFs can fail table detection; fall back to text
+            prev_page_table = last_table if last_table and last_table["ends_low"] else None
 
-            # 2. Extract non-table text blocks
-            non_table_lines = [
-                txt for rect, txt in text_blocks
-                if not (table_boxes and _rect_overlaps_any(rect, table_boxes))
+            # The caption is part of the table chunk; don't repeat it as prose
+            caption_boxes = [
+                r for r, txt in text_blocks
+                for box in table_boxes
+                if (box.y0 - 65) <= r.y1 <= (box.y0 + 6) and _is_caption(txt)
             ]
+            lines = _page_lines(page, page_num, table_boxes + caption_boxes, block_base)
+            block_base += 10_000
 
-            page_text = "\n\n".join(non_table_lines).strip()
-
-            # 3. If page has almost no text and no tables, treat as scanned and run OCR
-            if len(page_text) < 25 and not table_boxes:
+            if sum(len(l.text) for l in lines) < 25 and not table_boxes:
                 pix = page.get_pixmap(dpi=200)
                 img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
                 ocr_text = run_ocr_on_image(img)
-                if ocr_text:
-                    for part in chunk_prose(ocr_text):
-                        all_chunks.append(
-                            ExtractedChunk(
-                                page_number=page_num,
-                                chunk_index=chunk_idx,
-                                chunk_type="ocr",
-                                clause_numbers=extract_clause_numbers(part),
-                                content=part,
-                            )
-                        )
-                        chunk_idx += 1
-                continue
-
-            # 4. Chunk regular prose text
-            for part in chunk_prose(page_text):
-                all_chunks.append(
-                    ExtractedChunk(
-                        page_number=page_num,
-                        chunk_index=chunk_idx,
-                        chunk_type="text",
-                        clause_numbers=extract_clause_numbers(part),
-                        content=part,
-                    )
-                )
-                chunk_idx += 1
+                lines = []
+                block = block_base
+                for i, raw in enumerate(ocr_text.splitlines()):
+                    raw = raw.strip()
+                    if not raw:
+                        block += 1
+                        continue
+                    # OCR lines carry no font or block info: a line that starts a numbered
+                    # unit or list item starts a new paragraph
+                    if lines and (StructureParser.starts_unit(raw) or is_list_item(raw)):
+                        block += 1
+                    lines.append(Line(page_num, float(i), float(i), raw, 0.0, False, block, ocr=True))
+                block_base += 10_000
+            for ln in lines:
+                items.append((page_num, ln.y0, "line", ln))
+        if on_page:
+            on_page(page_count, page_count, False)
     finally:
         doc.close()
 
-    return page_count, all_chunks
+    # Page furniture removal works on lines only; tables keep their positions
+    all_lines = [p for _, _, k, p in items if k == "line"]
+    kept = {id(l) for l in remove_page_furniture(all_lines, page_heights)}
+    items = [it for it in items if it[2] == "table" or id(it[3]) in kept]
+    items.sort(key=lambda it: (it[0], it[1]))
+    return _build_chunks(page_count, items, title)
 
 
-def index_document_sync(doc_id: int, db_path: Optional[Path] = None) -> None:
-    """Background worker that extracts chunks from a PDF and writes them to SQLite + FTS5."""
-    with db_session(db_path) as conn:
-        row = conn.execute("SELECT id, file_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        if not row:
+def _build_chunks(page_count: int, items: List[tuple], title: str) -> ExtractedDocument:
+    parser = StructureParser(title)
+    parser.set_body_size([p for _, _, k, p in items if k == "line"])
+    # Parse lines, keeping tables at their place in reading order
+    sequence: List[tuple] = []   # ("para", Paragraph) | ("table", page, content, node_ord)
+    run: List[Line] = []
+
+    def flush():
+        if run:
+            _, paras = parser.parse_incremental(list(run))
+            sequence.extend(("para", p) for p in paras)
+            run.clear()
+
+    for page, _y, kind, payload in items:
+        if kind == "line":
+            run.append(payload)
+        else:
+            flush()
+            sequence.append(("table", page, payload, parser.current))
+    flush()
+    nodes = parser.nodes
+    structured = any(n.number for n in nodes)
+
+    chunks: List[ExtractedChunk] = []
+    pending: List[Paragraph] = []
+
+    def emit_text():
+        if not pending:
             return
-        file_path = Path(row["file_path"])
-        conn.execute(
-            "UPDATE documents SET status = 'processing', error_reason = NULL WHERE id = ?",
-            (doc_id,),
-        )
+        node = pending[0].node
+        page = pending[0].page
+        text = "\n\n".join(p.text for p in pending).strip()
+        ctype = "ocr" if any(p.ocr for p in pending) else "text"
+        pending.clear()
+        if not text:
+            return
+        n = nodes[node]
+        if n.kind == "heading" and text == n.heading and n.children:
+            return  # a bare heading: its words live on in the heading path of its children
+        unit = structured and node != ROOT
+        parts = chunk_prose(text, max_chars=LEAF_MAX_CHARS if unit else UNSTRUCTURED_MAX_CHARS,
+                            overlap=0 if unit else 120)
+        for part in parts:
+            chunks.append(_make_chunk(nodes, node, page, ctype, part))
 
-    try:
-        if not file_path.exists():
-            raise FileNotFoundError(f"PDF file not found: {file_path}")
+    for entry in sequence:
+        if entry[0] == "para":
+            para: Paragraph = entry[1]
+            if pending and (pending[0].node != para.node or pending[0].page != para.page):
+                emit_text()
+            pending.append(para)
+        else:
+            emit_text()
+            _, page, content, node = entry
+            chunks.append(_make_chunk(nodes, node, page, "table", content))
+    emit_text()
 
-        page_count, extracted = extract_pdf_chunks(file_path)
-        if not extracted:
-            raise ValueError("No readable text, tables, or OCR content found in PDF")
+    # Number chunks in reading order and count the parts of each unit
+    per_node: Dict[int, List[ExtractedChunk]] = {}
+    for i, ch in enumerate(chunks):
+        ch.chunk_index = i
+        # Parts only make sense for a structural unit; unstructured text is independent chunks
+        if ch.chunk_type != "table" and ch.node_ord != ROOT and (ch.node_number or nodes[ch.node_ord].kind == "heading"):
+            per_node.setdefault(ch.node_ord, []).append(ch)
+    for group in per_node.values():
+        for n, ch in enumerate(group, 1):
+            ch.part_no, ch.part_count = n, len(group)
 
-        with db_session(db_path) as conn:
-            # Make sure no stale chunks remain for this doc
-            delete_doc_chunks(conn, doc_id)
+    ext_nodes = [
+        ExtractedNode(n.ord, n.parent, n.level, n.kind, n.number, n.heading,
+                      heading_path(nodes, n.ord), n.start_page, n.end_page)
+        for n in nodes
+    ]
+    return ExtractedDocument(page_count, chunks, ext_nodes)
 
-            for ch in extracted:
-                cur = conn.execute(
-                    """
-                    INSERT INTO chunks (doc_id, page_number, chunk_index, chunk_type, clause_numbers, content)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        doc_id,
-                        ch.page_number,
-                        ch.chunk_index,
-                        ch.chunk_type,
-                        json.dumps(ch.clause_numbers),
-                        ch.content,
-                    ),
-                )
-                chunk_id = cur.lastrowid
-                conn.execute(
-                    "INSERT INTO chunks_fts (chunk_id, doc_id, content) VALUES (?, ?, ?)",
-                    (chunk_id, doc_id, ch.content),
-                )
 
-            conn.execute(
-                "UPDATE documents SET status = 'ready', page_count = ?, error_reason = NULL WHERE id = ?",
-                (page_count, doc_id),
-            )
-    except Exception as exc:
-        with db_session(db_path) as conn:
-            conn.execute(
-                "UPDATE documents SET status = 'failed', error_reason = ? WHERE id = ?",
-                (str(exc)[:500], doc_id),
-            )
+def _make_chunk(nodes, node_ord: int, page: int, ctype: str, content: str) -> ExtractedChunk:
+    nums = node_numbers(nodes, node_ord)
+    own = nodes[node_ord].number if nodes[node_ord].kind not in ("part", "chapter", "schedule", "annex", "annexure", "appendix") else None
+    clause_numbers = list(dict.fromkeys(([own] if own else []) + extract_clause_numbers(content)))
+    return ExtractedChunk(
+        page_number=page, chunk_index=0, chunk_type=ctype, clause_numbers=clause_numbers, content=content,
+        node_ord=node_ord, node_number=own, node_numbers=nums, heading_path=heading_path(nodes, node_ord),
+    )
+
+
+def extract_pdf_chunks(
+    pdf_path: Path, on_page: Optional[Callable[[int, int, bool], None]] = None
+) -> Tuple[int, List[ExtractedChunk]]:
+    doc = extract_document(pdf_path, on_page)
+    return doc.page_count, doc.chunks
 
 
 def render_highlighted_page(pdf_path: Path, page_number: int, highlight_text: str = "") -> bytes:

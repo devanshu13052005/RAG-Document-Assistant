@@ -7,7 +7,19 @@ pytesseract==0.3.13
 rapidocr>=2.0.0
 onnxruntime>=1.20.0
 numpy==2.2.1
-scikit-learn==1.6.0
 httpx==0.28.1
 python-dotenv==1.2.4
+# Postgres + pgvector
+psycopg[binary,pool]==3.3.9
+pgvector==0.5.1
+# Queue / progress
+redis==8.1.0
+rq==3.0.1
+# Auth
+PyJWT==2.15.1
+bcrypt==5.1.0
+# Embeddings (multilingual-e5-large via ONNX, no PyTorch) and BM25 preprocessing
+fastembed==0.9.1
+snowballstemmer==3.2.1
+# Tests
 pytest==8.3.4

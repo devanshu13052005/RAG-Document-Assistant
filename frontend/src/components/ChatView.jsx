@@ -14,7 +14,6 @@ const STARTER_PROMPTS = [
 ];
 
 export default function ChatView({
-  username,
   conversationId,
   onConversationCreated,
   onOpenCitation,
@@ -32,10 +31,10 @@ export default function ChatView({
       setMessages([]);
       return;
     }
-    apiFetch(`/api/conversations/${conversationId}/messages`, { username })
+    apiFetch(`/api/conversations/${conversationId}/messages`)
       .then((data) => setMessages(data.messages || []))
       .catch(() => setMessages([]));
-  }, [conversationId, username]);
+  }, [conversationId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -57,7 +56,6 @@ export default function ChatView({
 
     try {
       await streamChat({
-        username,
         message: question,
         conversationId,
         asOnDate: asOnDate || null,
@@ -76,7 +74,9 @@ export default function ChatView({
                     citations: meta.citations || [],
                     retrieved_passages: meta.retrieved_passages || [],
                     latency_ms: meta.latency_ms,
-                    est_cost_usd: meta.est_cost_usd,
+                    cost_usd: meta.cost_usd,
+                    prompt_tokens: meta.prompt_tokens,
+                    completion_tokens: meta.completion_tokens,
                   }
                 : m
             )
@@ -100,7 +100,6 @@ export default function ChatView({
   async function saveFeedback(messageId, rating, comment) {
     try {
       await apiFetch("/api/feedback", {
-        username,
         method: "POST",
         body: { message_id: messageId, rating, comment: comment || "" },
       });
@@ -209,6 +208,7 @@ export default function ChatView({
                           <button
                             key={`${c.doc_id}-${c.page_number}-${idx}`}
                             onClick={() => onOpenCitation(c)}
+                            title={c.heading_path || c.label}
                             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-medium transition"
                           >
                             <FileText className="w-3.5 h-3.5" />
@@ -237,6 +237,12 @@ export default function ChatView({
                           </button>
                         )}
                         {m.latency_ms ? <span>{m.latency_ms} ms</span> : null}
+                        {m.prompt_tokens ? (
+                          <span title="prompt + completion tokens">
+                            {m.prompt_tokens + (m.completion_tokens || 0)} tokens
+                          </span>
+                        ) : null}
+                        {m.cost_usd ? <span>${Number(m.cost_usd).toFixed(5)}</span> : null}
                       </div>
 
                       <div className="flex items-center gap-1.5">
@@ -313,6 +319,8 @@ export default function ChatView({
                                   doc_title: p.doc_title,
                                   page_number: p.page_number,
                                   chunk_id: p.chunk_id,
+                                  version_id: p.version_id,
+                                  heading_path: p.heading_path,
                                   snippet: p.content,
                                 })
                               }
@@ -341,6 +349,13 @@ export default function ChatView({
                               </span>
                             </div>
                           </div>
+                          {(p.heading_path || p.expanded || p.part_count > 1) && (
+                            <div className="text-[11px] text-slate-500 mb-1">
+                              {p.heading_path}
+                              {p.part_count > 1 ? ` · part ${p.part_no} of ${p.part_count}` : ""}
+                              {p.expanded ? " · added for context" : ""}
+                            </div>
+                          )}
                           <p className="text-slate-600 whitespace-pre-wrap line-clamp-4">{p.content}</p>
                         </div>
                       ))}

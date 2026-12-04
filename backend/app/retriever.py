@@ -1,15 +1,44 @@
+"""Hybrid, access-controlled retrieval over Postgres.
+
+1. The set of searchable chunks ("live") is computed in SQL: documents the user may read
+   (app_readable_document_ids), only their current version, and only versions in force on
+   the "as on" date. Every candidate query joins on it, so nothing the user may not read is
+   scored, and nothing from a replaced version is ever returned. RLS on chunks/chunk_terms
+   enforces the same rule a second time.
+2. Keyword candidates: BM25 (k1=1.2, b=0.75) over our inverted index (chunk_terms), with
+   N, avgdl and df computed over the live set.
+3. Semantic candidates: cosine similarity with multilingual-e5-large embeddings (pgvector).
+4. Exact clause candidates: chunks containing a clause number named in the question, and
+   circulars that amend that clause.
+5. Fusion: 0.55 * normalised semantic + 0.45 * normalised BM25, plus clause/table boosts.
+   A clause named in the question boosts that unit and, slightly less, its sub-units.
+6. Amendment linking (latest rule wins; amending 4.12 also supersedes 4.12.x) and
+   same-rank disagreement detection.
+7. Small-to-big expansion for the answer (within a budget): the other parts of a unit that
+   was split at a page break, the whole subtree of a clause named in the question, and the
+   parent unit when two or more of its sub-units were hit. Expanded passages come after the
+   ranked ones and are marked expanded=True.
+"""
+
 import json
+import math
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import date
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
-
-from app.db import UserContext, db_session
+from app import embeddings, pg
+from app.auth import UserContext
 from app.pdf_processor import extract_query_clauses
+from app.textproc import analyze
+
+BM25_K1 = 1.2
+BM25_B = 0.75
+SEMANTIC_WEIGHT = 0.55
+KEYWORD_WEIGHT = 0.45
+KEYWORD_CANDIDATES = 200
+SEMANTIC_CANDIDATES = 50
+EXPANSION_BUDGET_CHARS = 24_000   # ~6k tokens of excerpt text per answer
 
 STOPWORDS = {
     "the", "is", "are", "was", "were", "a", "an", "of", "to", "in", "for", "on", "at",
@@ -20,10 +49,14 @@ STOPWORDS = {
 }
 
 
+
+
+
 @dataclass
 class RetrievedPassage:
     chunk_id: int
     doc_id: int
+    version_id: int
     doc_title: str
     doc_type: str
     package: str
@@ -34,18 +67,38 @@ class RetrievedPassage:
     clause_numbers: List[str]
     content: str
     score: float
-    amends_doc_id: Optional[int] = None
-    amends_clause: Optional[str] = None
+    keyword_score: float = 0.0
+    semantic_score: float = 0.0
+    # Clauses this passage's document (a circular) amends: [{"doc_id": target, "clause": "4.12.3"}]
+    amendments: List[dict] = field(default_factory=list)
     amended_by: List[dict] = field(default_factory=list)
     is_latest_amendment: bool = False
     is_superseded: bool = False
     disagrees_with: List[dict] = field(default_factory=list)
     coverage: float = 1.0  # share of the question (weighted by word rarity) found in this passage
+    # Structure
+    chunk_index: int = 0
+    node_ord: int = 0
+    node_number: Optional[str] = None
+    node_numbers: List[str] = field(default_factory=list)  # unit + numbered ancestors
+    heading_path: str = ""
+    part_no: int = 1
+    part_count: int = 1
+    expanded: bool = False  # added by small-to-big expansion, not ranked
+
+    @property
+    def amends_doc_id(self) -> Optional[int]:
+        return self.amendments[0]["doc_id"] if self.amendments else None
+
+    @property
+    def amends_clause(self) -> Optional[str]:
+        return self.amendments[0]["clause"] if self.amendments else None
 
     def to_dict(self) -> dict:
         return {
             "chunk_id": self.chunk_id,
             "doc_id": self.doc_id,
+            "version_id": self.version_id,
             "doc_title": self.doc_title,
             "doc_type": self.doc_type,
             "package": self.package,
@@ -56,6 +109,8 @@ class RetrievedPassage:
             "clause_numbers": self.clause_numbers,
             "content": self.content,
             "score": round(float(self.score), 4),
+            "keyword_score": round(float(self.keyword_score), 4),
+            "semantic_score": round(float(self.semantic_score), 4),
             "coverage": round(float(self.coverage), 3),
             "amends_doc_id": self.amends_doc_id,
             "amends_clause": self.amends_clause,
@@ -63,7 +118,13 @@ class RetrievedPassage:
             "is_latest_amendment": self.is_latest_amendment,
             "is_superseded": self.is_superseded,
             "disagrees_with": self.disagrees_with,
+            "heading_path": self.heading_path,
+            "node_number": self.node_number,
+            "part_no": self.part_no,
+            "part_count": self.part_count,
+            "expanded": self.expanded,
         }
+
 
 
 def rewrite_followup_query(query: str, history: List[dict]) -> str:
@@ -108,56 +169,218 @@ def rewrite_followup_query(query: str, history: List[dict]) -> str:
     return f"{' '.join(kept[:8])} {q}"
 
 
-def _build_access_filter(
-    user: UserContext,
-    as_on_date: Optional[str] = None,
-    alias: str = "d",
-) -> Tuple[str, List]:
-    """Build SQL WHERE clause enforcing active status, package access, and optional 'as on' date."""
-    clauses = [f"{alias}.is_active = 1", f"{alias}.status = 'ready'"]
-    params: List = []
-
-    allowed = user.allowed_packages()
-    if allowed is not None:
-        placeholders = ",".join("?" for _ in allowed)
-        clauses.append(f"{alias}.package IN ({placeholders})")
-        params.extend(allowed)
-
-    if as_on_date:
-        clauses.append(f"{alias}.effective_date <= ?")
-        params.append(as_on_date)
-
-    return " AND ".join(clauses), params
 
 
-def _fts_query_tokens(query: str) -> str:
-    tokens = re.findall(r"[A-Za-z0-9]+(?:\.[0-9]+)*", query.lower())
-    useful = [t for t in tokens if t not in STOPWORDS and len(t) > 1]
-    if not useful:
-        useful = [t for t in tokens if len(t) > 1]
-    if not useful:
-        return ""
-    # Quote each token so punctuation like dots in clause numbers doesn't break FTS5 syntax
-    return " OR ".join(f'"{t}"' for t in useful[:12])
+# Readable, current, in-force chunks' versions. Parameters: uid, as_on.
+_LIVE_CTE = """
+live AS (
+    SELECT d.id AS document_id, d.current_version_id AS version_id, d.title, d.doc_type,
+           coalesce(d.package_code, 'all') AS package, v.date_of_issue, v.effective_date
+    FROM documents d
+    JOIN app_readable_document_ids(%(uid)s) r ON r.document_id = d.id
+    JOIN document_versions v ON v.id = d.current_version_id
+    WHERE d.current_version_id IS NOT NULL
+      AND (%(as_on)s::date IS NULL OR v.effective_date <= %(as_on)s::date)
+)
+"""
 
 
-def _row_to_passage(row, score: float) -> RetrievedPassage:
+def _iso(d) -> str:
+    return d.isoformat() if isinstance(d, date) else str(d)
+
+
+def _row_to_passage(row: dict, amendments: Dict[int, List[dict]]) -> RetrievedPassage:
     return RetrievedPassage(
         chunk_id=row["chunk_id"],
         doc_id=row["doc_id"],
+        version_id=row["version_id"],
         doc_title=row["title"],
         doc_type=row["doc_type"],
         package=row["package"],
-        date_of_issue=row["date_of_issue"],
-        effective_date=row["effective_date"],
+        date_of_issue=_iso(row["date_of_issue"]),
+        effective_date=_iso(row["effective_date"]),
         page_number=row["page_number"],
         chunk_type=row["chunk_type"],
-        clause_numbers=json.loads(row["clause_numbers"] or "[]"),
+        clause_numbers=list(row["clause_numbers"] or []),
         content=row["content"],
-        score=score,
-        amends_doc_id=row["amends_doc_id"],
-        amends_clause=row["amends_clause"],
+        score=0.0,
+        amendments=amendments.get(row["doc_id"], []),
+        chunk_index=row["chunk_index"],
+        node_ord=row["node_ord"],
+        node_number=row["node_number"],
+        node_numbers=list(row["node_numbers"] or []),
+        heading_path=row["heading_path"] or "",
+        part_no=row["part_no"],
+        part_count=row["part_count"],
     )
+
+
+_CHUNK_COLUMNS = """
+    c.id AS chunk_id, c.document_id AS doc_id, c.version_id, c.page_number, c.chunk_index,
+    c.chunk_type, c.clause_numbers, c.content,
+    c.node_ord, c.node_number, c.node_numbers, c.heading_path, c.part_no, c.part_count,
+    l.title, l.doc_type, l.package, l.date_of_issue, l.effective_date
+"""
+
+
+class _Corpus:
+    """Corpus statistics over the live set, for BM25 and coverage."""
+
+    def __init__(self, n: int, avgdl: float, df: Dict[str, int]):
+        self.n = n
+        self.avgdl = avgdl or 1.0
+        self.df = df
+
+    def bm25_idf(self, term: str) -> float:
+        df = self.df.get(term, 0)
+        return math.log(1 + (self.n - df + 0.5) / (df + 0.5))
+
+    def coverage_idf(self, term: str) -> float:
+        # Smoothed IDF; unseen words get the maximum weight, so a question about something
+        # the documents never mention ("salary") cannot be covered by its common words.
+        return math.log((1 + self.n) / (1 + self.df.get(term, 0))) + 1
+
+
+def _corpus_stats(conn, params: dict, terms: List[str]) -> _Corpus:
+    row = conn.execute(
+        f"""WITH {_LIVE_CTE}
+            SELECT count(*) AS n, coalesce(avg(c.token_count), 0)::float AS avgdl
+            FROM chunks c JOIN live l ON l.version_id = c.version_id""",
+        params,
+    ).fetchone()
+    df: Dict[str, int] = {}
+    if terms:
+        for r in conn.execute(
+            f"""WITH {_LIVE_CTE}
+                SELECT t.term, count(*) AS df
+                FROM chunk_terms t
+                JOIN chunks c ON c.id = t.chunk_id
+                JOIN live l ON l.version_id = c.version_id
+                WHERE t.term = ANY(%(terms)s)
+                GROUP BY t.term""",
+            {**params, "terms": terms},
+        ):
+            df[r["term"]] = r["df"]
+    return _Corpus(row["n"], row["avgdl"], df)
+
+
+def _bm25(conn, params: dict, corpus: _Corpus, terms: List[str]) -> Dict[int, float]:
+    if not terms or corpus.n == 0:
+        return {}
+    idfs = [corpus.bm25_idf(t) for t in terms]
+    rows = conn.execute(
+        f"""WITH {_LIVE_CTE},
+            q AS (SELECT * FROM unnest(%(terms)s::text[], %(idfs)s::float8[]) AS q(term, idf))
+            SELECT t.chunk_id,
+                   sum(q.idf * t.tf * (%(k1)s + 1)
+                       / (t.tf + %(k1)s * (1 - %(b)s + %(b)s * c.token_count / %(avgdl)s))) AS score
+            FROM chunk_terms t
+            JOIN q ON q.term = t.term
+            JOIN chunks c ON c.id = t.chunk_id
+            JOIN live l ON l.version_id = c.version_id
+            GROUP BY t.chunk_id
+            ORDER BY score DESC
+            LIMIT %(limit)s""",
+        {**params, "terms": terms, "idfs": idfs, "k1": BM25_K1, "b": BM25_B,
+         "avgdl": corpus.avgdl, "limit": KEYWORD_CANDIDATES},
+    )
+    return {r["chunk_id"]: float(r["score"]) for r in rows}
+
+
+def _semantic(conn, params: dict, qvec) -> Dict[int, float]:
+    conn.execute("SET LOCAL hnsw.ef_search = 100")
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")  # keep results under filters
+    rows = conn.execute(
+        f"""WITH {_LIVE_CTE}
+            SELECT c.id AS chunk_id, 1 - (c.embedding <=> %(qvec)s) AS sim
+            FROM chunks c JOIN live l ON l.version_id = c.version_id
+            ORDER BY c.embedding <=> %(qvec)s
+            LIMIT %(limit)s""",
+        {**params, "qvec": qvec, "limit": SEMANTIC_CANDIDATES},
+    )
+    return {r["chunk_id"]: float(r["sim"]) for r in rows}
+
+
+def _similarities(conn, ids: List[int], qvec) -> Dict[int, float]:
+    if not ids:
+        return {}
+    rows = conn.execute(
+        "SELECT id, 1 - (embedding <=> %s) AS sim FROM chunks WHERE id = ANY(%s)", [qvec, ids]
+    )
+    return {r["id"]: float(r["sim"]) for r in rows}
+
+
+def _clause_candidates(conn, params: dict, clauses: List[str]) -> Tuple[set, set, set]:
+    """(chunks of / mentioning a named clause, chunks of its sub-units, chunks of circulars amending it)."""
+    if not clauses:
+        return set(), set(), set()
+    p = {**params, "clauses": clauses}
+    direct = {
+        r["chunk_id"] for r in conn.execute(
+            f"""WITH {_LIVE_CTE}
+                SELECT c.id AS chunk_id FROM chunks c JOIN live l ON l.version_id = c.version_id
+                WHERE c.clause_numbers && %(clauses)s::text[]""",
+            p,
+        )
+    }
+    subtree = {
+        r["chunk_id"] for r in conn.execute(
+            f"""WITH {_LIVE_CTE}
+                SELECT c.id AS chunk_id FROM chunks c JOIN live l ON l.version_id = c.version_id
+                WHERE c.node_numbers && %(clauses)s::text[]""",
+            p,
+        )
+    } - direct
+    amending = {
+        r["chunk_id"] for r in conn.execute(
+            f"""WITH {_LIVE_CTE}
+                SELECT c.id AS chunk_id FROM chunks c JOIN live l ON l.version_id = c.version_id
+                WHERE EXISTS (SELECT 1 FROM document_amendments a
+                              WHERE a.circular_document_id = c.document_id AND a.clause = ANY(%(clauses)s))""",
+            p,
+        )
+    }
+    return direct, subtree, amending
+
+
+def _amendments_for(conn, doc_ids: List[int]) -> Dict[int, List[dict]]:
+    out: Dict[int, List[dict]] = {}
+    if not doc_ids:
+        return out
+    for r in conn.execute(
+        """SELECT circular_document_id, target_document_id, clause FROM document_amendments
+           WHERE circular_document_id = ANY(%s) ORDER BY id""",
+        [doc_ids],
+    ):
+        out.setdefault(r["circular_document_id"], []).append(
+            {"doc_id": r["target_document_id"], "clause": r["clause"]}
+        )
+    return out
+
+
+def _load_passages(conn, params: dict, ids: List[int]) -> List[RetrievedPassage]:
+    if not ids:
+        return []
+    rows = conn.execute(
+        f"""WITH {_LIVE_CTE}
+            SELECT {_CHUNK_COLUMNS}
+            FROM chunks c JOIN live l ON l.version_id = c.version_id
+            WHERE c.id = ANY(%(ids)s)""",
+        {**params, "ids": ids},
+    ).fetchall()
+    amendments = _amendments_for(conn, sorted({r["doc_id"] for r in rows}))
+    return [_row_to_passage(r, amendments) for r in rows]
+
+
+def _normalise(values: Dict[int, float], floor: Optional[float] = None) -> Dict[int, float]:
+    if not values:
+        return {}
+    top = max(values.values())
+    low = min(values.values()) if floor is None else floor
+    span = top - low
+    if span <= 1e-9:
+        return {k: (1.0 if v > 0 else 0.0) for k, v in values.items()}
+    return {k: max(0.0, min(1.0, (v - low) / span)) for k, v in values.items()}
 
 
 def retrieve_passages(
@@ -166,118 +389,73 @@ def retrieve_passages(
     top_k: int = 5,
     as_on_date: Optional[str] = None,
     history: Optional[List[dict]] = None,
-    db_path: Optional[Path] = None,
+    conn=None,
 ) -> Tuple[List[RetrievedPassage], str]:
-    """
-    Hybrid access-controlled retrieval:
-    1. Filter documents in SQL by user's allowed packages, active flag, and as_on_date.
-    2. Combine FTS5 BM25 + TF-IDF cosine similarity + exact clause number boost.
-    3. Automatically link amending circulars with their base clauses so latest rule wins.
-    """
+    if conn is None:
+        with pg.session(user.id) as c:
+            return retrieve_passages(query, user, top_k, as_on_date, history, conn=c)
+
     effective_query = rewrite_followup_query(query, history or [])
     query_clauses = extract_query_clauses(effective_query)
+    params = {"uid": user.id, "as_on": as_on_date or None}
+    terms = list(dict.fromkeys(analyze(effective_query)))
 
-    where_sql, params = _build_access_filter(user, as_on_date=as_on_date, alias="d")
+    corpus = _corpus_stats(conn, params, terms)
+    if corpus.n == 0:
+        return [], effective_query
 
-    with db_session(db_path) as conn:
-        # 1. Fetch all accessible active chunks (hard access control boundary in SQL)
-        rows = conn.execute(
-            f"""
-            SELECT
-                c.id AS chunk_id, c.doc_id, c.page_number, c.chunk_type,
-                c.clause_numbers, c.content,
-                d.title, d.doc_type, d.package, d.date_of_issue, d.effective_date,
-                d.amends_doc_id, d.amends_clause
-            FROM chunks c
-            JOIN documents d ON c.doc_id = d.id
-            WHERE {where_sql}
-            """,
-            params,
-        ).fetchall()
+    bm25 = _bm25(conn, params, corpus, terms)
+    qvec = embeddings.embed_query(effective_query)
+    sem = _semantic(conn, params, qvec)
+    clause_direct, clause_subtree, clause_amending = _clause_candidates(conn, params, query_clauses)
 
-        if not rows:
-            return [], effective_query
+    ids = set(bm25) | set(sem) | clause_direct | clause_subtree | clause_amending
+    sims = dict(sem)
+    sims.update(_similarities(conn, [i for i in ids if i not in sims], qvec))
 
-        # 2. FTS5 BM25 scores (also filtered to the exact same accessible doc set)
-        fts_scores: Dict[int, float] = {}
-        fts_expr = _fts_query_tokens(effective_query)
-        if fts_expr:
-            try:
-                fts_rows = conn.execute(
-                    f"""
-                    SELECT f.chunk_id, bm25(chunks_fts) AS rank
-                    FROM chunks_fts f
-                    JOIN documents d ON f.doc_id = d.id
-                    WHERE chunks_fts MATCH ? AND {where_sql}
-                    ORDER BY rank
-                    LIMIT 40
-                    """,
-                    [fts_expr, *params],
-                ).fetchall()
-                if fts_rows:
-                    # bm25() in SQLite returns negative values (more negative = better match)
-                    raw = {r["chunk_id"]: -float(r["rank"]) for r in fts_rows}
-                    max_v = max(raw.values()) or 1.0
-                    fts_scores = {cid: max(0.0, v / max_v) for cid, v in raw.items()}
-            except Exception:
-                fts_scores = {}
+    # BM25 normalised by the best hit; similarity normalised between the weakest semantic
+    # candidate and the best one (e5 similarities sit in a narrow band, e.g. 0.75-0.9).
+    kw_norm = _normalise({i: bm25.get(i, 0.0) for i in ids}, floor=0.0)
+    sem_floor = min(sem.values()) if sem else None
+    sem_norm = _normalise({i: sims.get(i, 0.0) for i in ids}, floor=sem_floor)
 
-        # 3. Vector similarity via TF-IDF (word bigrams) over accessible chunks only
-        corpus = [f"{r['title']} {r['content']}" for r in rows]
-        vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True)
-        try:
-            matrix = vec.fit_transform(corpus)
-            q_vec = vec.transform([effective_query])
-            cos_scores = cosine_similarity(q_vec, matrix).flatten()
-        except ValueError:
-            vec = None
-            cos_scores = np.zeros(len(rows), dtype=float)
+    q_lower = effective_query.lower()
+    wants_table = any(w in q_lower for w in ("table", "frequency", "test", "limit", "requirement", "layer"))
+    scored = []
+    for p in _load_passages(conn, params, list(ids)):
+        p.keyword_score = bm25.get(p.chunk_id, 0.0)
+        p.semantic_score = sims.get(p.chunk_id, 0.0)
+        score = SEMANTIC_WEIGHT * sem_norm.get(p.chunk_id, 0.0) + KEYWORD_WEIGHT * kw_norm.get(p.chunk_id, 0.0)
+        if p.chunk_id in clause_direct:
+            score += 0.75  # Variant A: a named clause wins even if vector search ranks it low
+        elif p.chunk_id in clause_subtree:
+            score += 0.6   # its sub-units ("clause 4.12" -> 4.12.1, 4.12.2, ...)
+        if p.chunk_id in clause_amending:
+            score += 0.85
+        if p.chunk_type == "table" and wants_table:
+            score += 0.12
+        p.score = score
+        scored.append(p)
 
-        # 4. Combine scores with exact clause boost
-        scored: List[RetrievedPassage] = []
-        q_lower = effective_query.lower()
-        for idx, row in enumerate(rows):
-            cid = row["chunk_id"]
-            bm25_s = fts_scores.get(cid, 0.0)
-            cos_s = float(cos_scores[idx])
-            score = 0.55 * cos_s + 0.45 * bm25_s
+    scored.sort(key=lambda p: (p.score, -p.chunk_id), reverse=True)
+    candidates = scored[: max(top_k * 2, 12)]
+    top_passages = candidates[:top_k]
 
-            row_clauses = json.loads(row["clause_numbers"] or "[]")
-            # Strong boost when user asks for a specific clause number (Variant A)
-            if query_clauses:
-                if any(qc in row_clauses for qc in query_clauses):
-                    score += 0.75
-                if row["amends_clause"] and row["amends_clause"] in query_clauses:
-                    score += 0.85
+    top_passages = _attach_amendments(conn, params, top_passages, top_k=top_k)
 
-            # Slight boost if query mentions a table/frequency and chunk is a table
-            if row["chunk_type"] == "table" and any(
-                w in q_lower for w in ("table", "frequency", "test", "limit", "requirement", "layer")
-            ):
-                score += 0.12
-
-            scored.append(_row_to_passage(row, score))
-
-        scored.sort(key=lambda p: p.score, reverse=True)
-        candidates = scored[: max(top_k * 2, 12)]
-        top_passages = candidates[:top_k]
-
-        # 5. Amendment linking: ensure circulars and their target base clauses travel together
-        top_passages = _attach_amendments(conn, top_passages, user, as_on_date, top_k=top_k)
-
-    if vec is not None:
-        pool_by_id = {p.chunk_id: p for p in top_passages}
-        for c in candidates:
-            pool_by_id.setdefault(c.chunk_id, c)
-        _score_coverage(list(pool_by_id.values()), effective_query, vec)
+    pool_by_id = {p.chunk_id: p for p in top_passages}
+    for c in candidates:
+        pool_by_id.setdefault(c.chunk_id, c)
+    _score_coverage(list(pool_by_id.values()), effective_query, corpus)
 
     top_passages = _attach_same_rank_conflicts(
         top_passages, candidates, effective_query, query_clauses, top_k=top_k
     )
+    top_passages = _expand(conn, params, top_passages, query_clauses)
     return top_passages, effective_query
 
 
-# Words that show up in questions but say nothing about the topic
+
 GENERIC_QUERY_WORDS = {
     "need", "needed", "required", "require", "requirement", "allowed", "permitted", "mean", "means",
     "according", "mentioned", "specified", "given", "used", "use", "current", "latest", "new",
@@ -285,174 +463,223 @@ GENERIC_QUERY_WORDS = {
 }
 
 
-def _score_coverage(passages: List[RetrievedPassage], query: str, vec: TfidfVectorizer) -> None:
+
+
+def _amend_map(conn, params: dict) -> Dict[Tuple[int, str], List[dict]]:
+    out: Dict[Tuple[int, str], List[dict]] = {}
+    for c in conn.execute(
+        f"""WITH {_LIVE_CTE}
+            SELECT a.circular_document_id AS id, l.title, l.effective_date, a.target_document_id, a.clause
+            FROM document_amendments a JOIN live l ON l.document_id = a.circular_document_id
+            ORDER BY l.effective_date DESC, a.circular_document_id DESC""",
+        params,
+    ):
+        out.setdefault((c["target_document_id"], c["clause"]), []).append(
+            {"doc_id": c["id"], "title": c["title"], "effective_date": _iso(c["effective_date"]),
+             "amends_clause": c["clause"]}
+        )
+    return out
+
+
+def _expand(conn, params: dict, passages: List[RetrievedPassage], query_clauses: List[str]) -> List[RetrievedPassage]:
+    """Small-to-big: give the model whole units, not fragments, within EXPANSION_BUDGET_CHARS."""
+    if not passages:
+        return passages
+    have = {p.chunk_id for p in passages}
+    used = sum(len(p.content) for p in passages)
+    extra: List[RetrievedPassage] = []
+    amends = None
+
+    def add(where: str, args: dict, flags_from: Optional[RetrievedPassage] = None) -> None:
+        nonlocal used, amends
+        rows = conn.execute(
+            f"""WITH {_LIVE_CTE}
+                SELECT {_CHUNK_COLUMNS}
+                FROM chunks c JOIN live l ON l.version_id = c.version_id
+                WHERE {where}
+                ORDER BY c.chunk_index""",
+            {**params, **args},
+        ).fetchall()
+        new = [r for r in rows if r["chunk_id"] not in have]
+        if not new:
+            return
+        amendments = _amendments_for(conn, sorted({r["doc_id"] for r in new}))
+        for r in new:
+            if used + len(r["content"]) > EXPANSION_BUDGET_CHARS:
+                return
+            p = _row_to_passage(r, amendments)
+            p.expanded = True
+            if flags_from is not None:   # another part of the same unit: same status
+                p.is_superseded, p.amended_by = flags_from.is_superseded, list(flags_from.amended_by)
+                p.is_latest_amendment = flags_from.is_latest_amendment
+            else:                        # a sub-unit: check its own amendment status
+                if amends is None:
+                    amends = _amend_map(conn, params)
+                for num in p.node_numbers + p.clause_numbers:
+                    circs = amends.get((p.doc_id, num))
+                    if circs:
+                        p.is_superseded, p.amended_by = True, circs
+                        break
+            have.add(p.chunk_id)
+            used += len(p.content)
+            extra.append(p)
+
+    # 1. The rest of a unit that was split at a page break or by size
+    for p in passages:
+        if p.part_count > 1:
+            add("c.version_id = %(v)s AND c.node_ord = %(n)s", {"v": p.version_id, "n": p.node_ord}, flags_from=p)
+    # 2. A clause named in the question: the clause and all its sub-units
+    for qc in query_clauses:
+        for v in dict.fromkeys(p.version_id for p in passages if qc in p.node_numbers):
+            add("c.version_id = %(v)s AND %(num)s = ANY(c.node_numbers)", {"v": v, "num": qc})
+    # 3. Two or more sub-units of one parent were hit: give the parent unit whole
+    siblings: Dict[Tuple[int, str], set] = {}
+    for p in passages:
+        if len(p.node_numbers) >= 2:
+            siblings.setdefault((p.version_id, p.node_numbers[-2]), set()).add(p.node_ord)
+    for (v, parent), ords in siblings.items():
+        if len(ords) >= 2:
+            add("c.version_id = %(v)s AND %(num)s = ANY(c.node_numbers)", {"v": v, "num": parent})
+    return passages + extra
+
+
+_GENERIC_TERMS = None
+
+
+def _generic_terms() -> set:
+    global _GENERIC_TERMS
+    if _GENERIC_TERMS is None:
+        _GENERIC_TERMS = {t for w in GENERIC_QUERY_WORDS for t in analyze(w)}
+    return _GENERIC_TERMS
+
+
+def _score_coverage(passages: List[RetrievedPassage], query: str, corpus: _Corpus) -> None:
     """
-    How much of the question each passage actually contains, weighted by how rare each word is.
+    How much of the question each passage contains, weighted by how rare each word is.
     "Salary of the project director" matches a clause mentioning the Project Director,
     but "salary" (the word that matters) is missing, so coverage stays low.
+    Uses the same preprocessing as the BM25 index, so "cubes"/"cube" and "%"/"percent" match.
     """
-    vocab, idf = vec.vocabulary_, vec.idf_
-    max_idf = float(idf.max())
-    terms = [t for t in vec.build_analyzer()(query) if " " not in t and t not in GENERIC_QUERY_WORDS]
-    weights = {t: float(idf[vocab[t]]) if t in vocab else max_idf for t in dict.fromkeys(terms)}
+    generic = _generic_terms()
+    terms = [t for t in dict.fromkeys(analyze(query)) if t not in generic]
+    weights = {t: corpus.coverage_idf(t) for t in terms}
     total = sum(weights.values())
     if not total:
         return
-
     for p in passages:
-        raw_text = f"{p.doc_title} {p.content}".lower()
-        words = set(re.findall(r"\w\w+", raw_text))
-        stems = {w[:5] for w in words}  # crude stemming: "cubes" ~ "cube", "curing" ~ "cured"
-        has_pct = "%" in raw_text
-        hit = sum(
-            w for t, w in weights.items()
-            if t in words or t[:5] in stems or (has_pct and t in ("percent", "percentage"))
-        )
-        p.coverage = hit / total
+        present = set(analyze(f"{p.doc_title} {p.content}"))
+        p.coverage = sum(w for t, w in weights.items() if t in present) / total
 
 
-def _attach_amendments(
-    conn,
-    passages: List[RetrievedPassage],
-    user: UserContext,
-    as_on_date: Optional[str],
-    top_k: int,
-) -> List[RetrievedPassage]:
+def _attach_amendments(conn, params: dict, passages: List[RetrievedPassage], top_k: int) -> List[RetrievedPassage]:
     """
-    Link base clauses with their amending circulars (still enforcing user access & as_on_date).
-    If a circular amends a retrieved clause, pull in the circular and mark it as latest.
-    If a circular was retrieved directly, also pull in the base clause so both are cited.
+    Link base clauses with their amending circulars (still enforcing access & as-on date:
+    only circulars in the live set count). If a circular amends a retrieved clause, pull in
+    the circular and mark it latest. If a circular was retrieved directly, also pull in the
+    base clause so both are cited.
     """
-    where_sql, params = _build_access_filter(user, as_on_date=as_on_date, alias="d")
-
-    # Fetch all active, accessible circulars that amend something
     circular_rows = conn.execute(
-        f"""
-        SELECT d.id, d.title, d.date_of_issue, d.effective_date, d.amends_doc_id, d.amends_clause
-        FROM documents d
-        WHERE {where_sql}
-          AND d.doc_type = 'circular'
-          AND d.amends_doc_id IS NOT NULL
-          AND d.amends_clause IS NOT NULL
-        ORDER BY d.effective_date DESC, d.date_of_issue DESC, d.id DESC
-        """,
+        f"""WITH {_LIVE_CTE}
+            SELECT a.circular_document_id AS id, l.title, l.date_of_issue, l.effective_date,
+                   a.target_document_id AS amends_doc_id, a.clause AS amends_clause
+            FROM document_amendments a
+            JOIN live l ON l.document_id = a.circular_document_id
+            ORDER BY l.effective_date DESC, l.date_of_issue DESC, a.circular_document_id DESC""",
         params,
     ).fetchall()
-
     if not circular_rows:
         return passages
 
-    # Group circulars by (amends_doc_id, amends_clause), sorted newest effective_date first
     amend_map: Dict[Tuple[int, str], List[dict]] = {}
     for c in circular_rows:
-        key = (c["amends_doc_id"], c["amends_clause"].strip())
-        amend_map.setdefault(key, []).append(dict(c))
+        c = {**c, "date_of_issue": _iso(c["date_of_issue"]), "effective_date": _iso(c["effective_date"])}
+        amend_map.setdefault((c["amends_doc_id"], c["amends_clause"]), []).append(c)
 
     by_chunk_id: Dict[int, RetrievedPassage] = {p.chunk_id: p for p in passages}
     extras: List[RetrievedPassage] = []
+    doc_cache: Dict[int, List[RetrievedPassage]] = {}
 
-    # Helper to load chunks for a specific doc (optionally matching a clause)
+    def doc_chunks(doc_id: int) -> List[RetrievedPassage]:
+        if doc_id not in doc_cache:
+            rows = conn.execute(
+                f"""WITH {_LIVE_CTE}
+                    SELECT {_CHUNK_COLUMNS}
+                    FROM chunks c JOIN live l ON l.version_id = c.version_id
+                    WHERE c.document_id = %(doc)s
+                    ORDER BY c.page_number, c.chunk_index""",
+                {**params, "doc": doc_id},
+            ).fetchall()
+            amendments = _amendments_for(conn, [doc_id])
+            doc_cache[doc_id] = [_row_to_passage(r, amendments) for r in rows]
+        return doc_cache[doc_id]
+
     def fetch_doc_chunks(doc_id: int, clause: Optional[str] = None) -> List[RetrievedPassage]:
-        c_rows = conn.execute(
-            f"""
-            SELECT
-                c.id AS chunk_id, c.doc_id, c.page_number, c.chunk_type,
-                c.clause_numbers, c.content,
-                d.title, d.doc_type, d.package, d.date_of_issue, d.effective_date,
-                d.amends_doc_id, d.amends_clause
-            FROM chunks c
-            JOIN documents d ON c.doc_id = d.id
-            WHERE c.doc_id = ? AND {where_sql}
-            ORDER BY c.page_number, c.chunk_index
-            """,
-            [doc_id, *params],
-        ).fetchall()
-        matched = []
-        for r in c_rows:
-            r_clauses = json.loads(r["clause_numbers"] or "[]")
-            if clause is None or clause in r_clauses or clause in r["content"]:
-                matched.append(_row_to_passage(r, 0.0))
-        return matched[:2] if matched else ([_row_to_passage(c_rows[0], 0.0)] if c_rows else [])
+        rows = doc_chunks(doc_id)
+        matched = [
+            r for r in rows
+            if clause is None or clause in r.clause_numbers or clause in r.node_numbers or clause in r.content
+        ]
+        picked = matched[:2] if matched else rows[:1]
+        # Fresh copies so flags set here don't leak between callers
+        return [RetrievedPassage(**{**r.__dict__, "amended_by": [], "disagrees_with": []}) for r in picked]
+
+    def meta(circs: List[dict]) -> List[dict]:
+        return [
+            {"doc_id": c["id"], "title": c["title"], "effective_date": c["effective_date"],
+             "amends_clause": c["amends_clause"]}
+            for c in circs
+        ]
+
+    def promote(chunk: RetrievedPassage, score: float) -> None:
+        existing = by_chunk_id.get(chunk.chunk_id)
+        if existing is None:
+            chunk.score = score
+            chunk.is_latest_amendment = True
+            by_chunk_id[chunk.chunk_id] = chunk
+            extras.append(chunk)
+        else:
+            existing.is_latest_amendment = True
+            existing.score = max(existing.score, score)
 
     top_score = passages[0].score if passages else 0.0
     min_amend_score = max(0.22, top_score * 0.65)
 
     for p in list(passages):
-        # Only attach amendments for passages that are actually relevant to the query
         if p.score < min_amend_score:
             continue
 
-        # Case A: Retrieved passage is a base doc containing a clause that has amending circular(s)
-        for cl in p.clause_numbers:
-            key = (p.doc_id, cl)
-            if key in amend_map:
-                circs = amend_map[key]
-                p.amended_by = [
-                    {
-                        "doc_id": c["id"],
-                        "title": c["title"],
-                        "effective_date": c["effective_date"],
-                        "amends_clause": c["amends_clause"],
-                    }
-                    for c in circs
-                ]
-                p.is_superseded = True
-                # Pull in the latest circular and rank it right above the base clause it amends
-                latest = circs[0]
-                for c_chunk in fetch_doc_chunks(latest["id"]):
-                    if c_chunk.chunk_id not in by_chunk_id:
-                        c_chunk.score = p.score + 0.15
-                        c_chunk.is_latest_amendment = True
-                        by_chunk_id[c_chunk.chunk_id] = c_chunk
-                        extras.append(c_chunk)
-                    else:
-                        by_chunk_id[c_chunk.chunk_id].is_latest_amendment = True
-                        by_chunk_id[c_chunk.chunk_id].score = max(
-                            by_chunk_id[c_chunk.chunk_id].score, p.score + 0.15
-                        )
-
-        # Case B: Retrieved passage is itself a circular -> pull in base clause and check if superseded
-        if p.doc_type == "circular" and p.amends_doc_id and p.amends_clause:
-            key = (p.amends_doc_id, p.amends_clause.strip())
-            circs = amend_map.get(key, [])
+        # Case A: base document clause that has amending circular(s). The unit's ancestors
+        # count too: a circular amending 4.12 supersedes 4.12.3.
+        for cl in dict.fromkeys(p.clause_numbers + p.node_numbers):
+            circs = amend_map.get((p.doc_id, cl))
             if circs:
-                if circs[0]["id"] == p.doc_id:
-                    p.is_latest_amendment = True
-                else:
-                    p.is_superseded = True
-                    latest = circs[0]
-                    for c_chunk in fetch_doc_chunks(latest["id"]):
-                        if c_chunk.chunk_id not in by_chunk_id:
-                            c_chunk.score = p.score + 0.20
-                            c_chunk.is_latest_amendment = True
-                            by_chunk_id[c_chunk.chunk_id] = c_chunk
-                            extras.append(c_chunk)
-                        else:
-                            by_chunk_id[c_chunk.chunk_id].is_latest_amendment = True
-                            by_chunk_id[c_chunk.chunk_id].score = max(
-                                by_chunk_id[c_chunk.chunk_id].score, p.score + 0.20
-                            )
+                p.amended_by = meta(circs)
+                p.is_superseded = True
+                for c_chunk in fetch_doc_chunks(circs[0]["id"]):
+                    promote(c_chunk, p.score + 0.15)
 
-            # Pull in the original base clause so the model can explain what changed
-            amended_meta = [
-                {
-                    "doc_id": c["id"],
-                    "title": c["title"],
-                    "effective_date": c["effective_date"],
-                    "amends_clause": c["amends_clause"],
-                }
-                for c in circs
-            ]
-            for b_chunk in fetch_doc_chunks(p.amends_doc_id, clause=p.amends_clause):
-                if b_chunk.chunk_id not in by_chunk_id:
+        # Case B: the passage is itself a circular -> pull in the base clause(s)
+        for am in p.amendments if p.doc_type == "circular" else []:
+            circs = amend_map.get((am["doc_id"], am["clause"]), [])
+            if not circs:
+                continue  # circular not in force on the as-on date
+            if circs[0]["id"] == p.doc_id:
+                p.is_latest_amendment = True
+            else:
+                p.is_superseded = True
+                for c_chunk in fetch_doc_chunks(circs[0]["id"]):
+                    promote(c_chunk, p.score + 0.20)
+            for b_chunk in fetch_doc_chunks(am["doc_id"], clause=am["clause"]):
+                existing = by_chunk_id.get(b_chunk.chunk_id)
+                if existing is None:
                     b_chunk.is_superseded = True
-                    b_chunk.amended_by = amended_meta
+                    b_chunk.amended_by = meta(circs)
                     b_chunk.score = max(0.05, p.score - 0.05)
                     by_chunk_id[b_chunk.chunk_id] = b_chunk
                     extras.append(b_chunk)
                 else:
-                    by_chunk_id[b_chunk.chunk_id].is_superseded = True
-                    by_chunk_id[b_chunk.chunk_id].amended_by = amended_meta
+                    existing.is_superseded = True
+                    existing.amended_by = meta(circs)
 
     combined = list(by_chunk_id.values())
     combined.sort(key=lambda x: x.score, reverse=True)
@@ -534,15 +761,10 @@ def _same_rank_non_amending(a: RetrievedPassage, b: RetrievedPassage) -> bool:
         return False
     if a.is_superseded or b.is_superseded:
         return False
-    if a.amends_doc_id == b.doc_id or b.amends_doc_id == a.doc_id:
+    if any(am["doc_id"] == b.doc_id for am in a.amendments) or any(am["doc_id"] == a.doc_id for am in b.amendments):
         return False
-    if (
-        a.doc_type == "circular"
-        and a.amends_doc_id
-        and b.amends_doc_id
-        and a.amends_doc_id == b.amends_doc_id
-        and (a.amends_clause or "").strip() == (b.amends_clause or "").strip()
-    ):
+    # Two circulars amending the same clause form a chain (latest wins), not a disagreement
+    if {(am["doc_id"], am["clause"]) for am in a.amendments} & {(am["doc_id"], am["clause"]) for am in b.amendments}:
         return False
     return True
 

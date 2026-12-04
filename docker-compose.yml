@@ -1,24 +1,101 @@
+# Required in .env: POSTGRES_PASSWORD, APP_DB_PASSWORD, JWT_SECRET
+# Optional: SEED_DEV_PASSWORD (creates the 5 demo users), LLM keys
+x-backend-env: &backend-env
+  # Passed as separate values (not a URL) so passwords may contain any character
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: roaddoc
+  POSTGRES_USER: roaddoc_owner
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+  SEED_DEV_PASSWORD: ${SEED_DEV_PASSWORD:-}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  DATA_DIR: /app/data
+  EMBEDDING_CACHE_DIR: /app/models
+
 services:
-  backend:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: roaddoc
+      POSTGRES_USER: roaddoc_owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/db/docker-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U roaddoc_owner -d roaddoc"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  # One-off: migrations, seeds, embedding model download (2.2 GB, first run only)
+  bootstrap:
     build: ./backend
-    ports:
-      - "8000:8000"
     env_file:
       - path: .env
         required: false
-    environment:
-      - DATA_DIR=/app/data
+    environment: *backend-env
+    command: >
+      sh -c "python -m app.migrate up &&
+             python -c 'from app import embeddings; embeddings.warm_up()' &&
+             python -m app.seed all"
     volumes:
-      - rag_data:/app/data
+      - uploads:/app/data
+      - models:/app/models
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment: *backend-env
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - uploads:/app/data
+      - models:/app/models
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment: *backend-env
+    volumes:
+      - uploads:/app/data
+      - models:/app/models
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
 
   frontend:
     build: ./frontend
     ports:
-      - "5173:5173"
+      - "${FRONTEND_PORT:-5173}:5173"
     environment:
       - VITE_API_TARGET=http://backend:8000
     depends_on:
       - backend
 
 volumes:
-  rag_data:
+  pg_data:
+  redis_data:
+  uploads:
+  models:

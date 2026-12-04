@@ -1,55 +1,40 @@
+"""Generated sample road-project PDFs (and the docs/manifest.json loader).
+
+Both return document specs; app/seed.py turns them into documents through the normal
+upload pipeline.
+"""
+
 import io
 import json
-import shutil
 from pathlib import Path
 from typing import List, Tuple
 
 import fitz  # PyMuPDF
 from PIL import Image, ImageDraw, ImageFont
 
-from app.config import UPLOAD_DIR
-from app.db import db_session
-from app.pdf_processor import index_document_sync
-
-DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 
 
-def load_manifest(docs_dir: Path, db_path=None, upload_dir: Path = UPLOAD_DIR) -> None:
-    """
-    Load real PDFs listed in docs/manifest.json. Circulars point to the document
-    they amend by title, so they're registered after everything else.
-    """
-    upload_dir.mkdir(parents=True, exist_ok=True)
+def load_manifest(docs_dir: Path) -> List[dict]:
+    """Document specs for real PDFs listed in docs/manifest.json. Circulars name the
+    document they amend by title."""
     entries = json.loads((docs_dir / "manifest.json").read_text(encoding="utf-8"))
-    entries.sort(key=lambda e: e["doc_type"] == "circular")
-    ids_by_title = {}
-
+    specs = []
     for e in entries:
         src = docs_dir / e["file"]
         if not src.exists():
             print(f"[manifest] skipping missing file: {src}")
             continue
-        dest = upload_dir / src.name
-        shutil.copy(src, dest)
-
-        amends_id = ids_by_title.get(e.get("amends")) if e.get("amends") else None
-        if e.get("amends") and not amends_id:
-            print(f"[manifest] '{e['title']}' amends unknown document '{e['amends']}'")
-
-        with db_session(db_path) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO documents (title, doc_type, filename, file_path, date_of_issue,
-                                       effective_date, package, amends_doc_id, amends_clause, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
-                """,
-                (e["title"], e["doc_type"], src.name, str(dest), e["date_of_issue"],
-                 e.get("effective_date", e["date_of_issue"]), e.get("package", "all"),
-                 amends_id, e.get("amends_clause")),
-            )
-            ids_by_title[e["title"]] = cur.lastrowid
-        index_document_sync(ids_by_title[e["title"]], db_path=db_path)
-        print(f"[manifest] indexed {e['title']}")
+        specs.append({
+            "title": e["title"],
+            "doc_type": e["doc_type"],
+            "path": src,
+            "date_of_issue": e["date_of_issue"],
+            "effective_date": e.get("effective_date", e["date_of_issue"]),
+            "package": e.get("package", "all"),
+            "amends": e.get("amends"),
+            "amends_clause": e.get("amends_clause"),
+        })
+    return specs
 
 
 def _make_text_pdf(dest: Path, pages: List[Tuple[str, List[str]]]) -> None:
@@ -133,20 +118,181 @@ def _make_scanned_image_pdf(dest: Path, page_texts: List[List[str]]) -> None:
     doc.close()
 
 
-def seed_sample_documents(db_path=None, upload_dir: Path = UPLOAD_DIR) -> None:
-    """Generate realistic road project PDFs and index them if the database has no documents yet."""
-    with db_session(db_path) as conn:
-        count = conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"]
-        if count > 0:
-            return
+def _make_structured_pdf(dest: Path, running_header: str, pages: List[List[Tuple[str, object]]]) -> None:
+    """A legal-style PDF: running header and "Page n of N" footer on every page, bold
+    headings, numbered clauses, indented list items and bordered tables.
 
-    # Real data provided? Load it instead of the generated sample set
-    if (DOCS_DIR / "manifest.json").exists():
-        load_manifest(DOCS_DIR, db_path=db_path, upload_dir=upload_dir)
-        return
+    Each page is a list of (style, content): "title" | "h1" | "h2" | "p" | "li" take text;
+    "table" takes (caption, rows). Text that should continue a clause across a page break
+    is simply the first "p" on the next page.
+    """
+    styles = {
+        "title": ("hebo", 15, 50, 10),
+        "h1": ("hebo", 12.5, 50, 8),
+        "h2": ("hebo", 11.5, 50, 6),
+        "p": ("helv", 10.5, 50, 7),
+        "li": ("helv", 10.5, 72, 4),
+    }
+    doc = fitz.open()
+    total = len(pages)
+    for n, items in enumerate(pages, 1):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((50, 34), running_header, fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
+        page.insert_text((265, 820), f"Page {n} of {total}", fontsize=8, fontname="helv", color=(0.4, 0.4, 0.4))
+        y = 62
+        for style, content in items:
+            if style == "table":
+                caption, rows = content
+                spare = page.insert_textbox(fitz.Rect(50, y, 545, y + 24), caption, fontsize=10, fontname="hebo")
+                if spare < 0:
+                    raise ValueError(f"caption does not fit: {caption}")
+                y += 24
+                cols = len(rows[0])
+                col_w, row_h = 495 / cols, 30
+                for r_i, row in enumerate(rows):
+                    for c_i, cell in enumerate(row):
+                        rect = fitz.Rect(50 + c_i * col_w, y, 50 + (c_i + 1) * col_w, y + row_h)
+                        page.draw_rect(rect, color=(0.3, 0.3, 0.3), width=0.6,
+                                       fill=(0.9, 0.92, 0.96) if r_i == 0 else None)
+                        page.insert_textbox(fitz.Rect(rect.x0 + 4, rect.y0 + 4, rect.x1 - 4, rect.y1 - 2),
+                                            cell, fontsize=8.5, fontname="hebo" if r_i == 0 else "helv")
+                    y += row_h
+                y += 12
+                continue
+            font, size, x, gap = styles[style]
+            box = fitz.Rect(x, y, 545, 800)
+            spare = page.insert_textbox(box, str(content), fontsize=size, fontname=font)
+            if spare < 0:
+                raise ValueError(f"text does not fit on page {n}: {str(content)[:40]}")
+            y = box.y1 - spare + gap
+    doc.save(str(dest))
+    doc.close()
 
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    seed_dir = upload_dir / "seed"
+
+def generate_legal_samples(seed_dir: Path) -> List[dict]:
+    """Two documents drafted like real contract and specification documents, for testing
+    the structure parser: a FIDIC-style General Conditions of Contract (Parts, Clauses,
+    Sub-Clauses, list items, a sub-clause that runs across a page break, numbering that
+    restarts in Part II) and a MoRTH-style specification section (Section 300 > 301 >
+    301.3 > 301.3.1, with a table)."""
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    gcc = seed_dir / "general_conditions_of_contract.pdf"
+    withholding = (
+        "14.6.1 Withholding: An Interim Payment Certificate shall not be withheld for any reason other than "
+        "the following. If any thing supplied or work done by the Contractor is not in accordance with the "
+        "Contract, the cost of rectification or replacement may be withheld until rectification or replacement "
+        "has been completed. If the Contractor was or is failing to perform any work or obligation in accordance "
+        "with the Contract, and had been so notified by the Engineer, the value of this work or obligation may be "
+        "withheld until the work or obligation has been performed."
+    )
+    filler = (
+        "The Engineer may in any Payment Certificate make any correction or modification that should properly be "
+        "made to any previous Payment Certificate. A Payment Certificate shall not be deemed to indicate the "
+        "Engineer's acceptance, approval, consent or satisfaction with the work done."
+    )
+    _make_structured_pdf(gcc, "NH-48 Widening Project, Package II  |  General Conditions of Contract", [
+        [
+            ("title", "GENERAL CONDITIONS OF CONTRACT"),
+            ("p", "Based on the FIDIC Conditions of Contract for Construction, adapted for the NH-48 Widening "
+                  "Project. These General Conditions apply to all packages unless the Particular Conditions say otherwise."),
+            ("h1", "PART I GENERAL PROVISIONS"),
+            ("h2", "Clause 14 Contract Price and Payment"),
+            ("p", "Sub-Clause 14.3 Application for Interim Payment Certificates: The Contractor shall submit a "
+                  "Statement to the Engineer after the end of each month, in a form approved by the Engineer, "
+                  "showing in detail the amounts to which the Contractor considers himself to be entitled."),
+            ("p", "14.3.1 Timing: The Statement shall be submitted in six paper copies and one electronic copy "
+                  "within 7 days after the end of the month to which it relates."),
+            ("p", "14.3.2 Supporting documents: Each Statement shall be accompanied by the following documents:"),
+            ("li", "(a) the monthly progress report for the period, signed by the Contractor's Representative;"),
+            ("li", "(b) measurement sheets jointly recorded with the Engineer's site staff;"),
+            ("li", "(c) laboratory test results for every work item claimed in the Statement;"),
+            ("li", "(d) copies of insurance renewals falling due in the month; and"),
+            ("li", "(e) a statement of materials brought to Site but not yet incorporated in the Works."),
+            ("p", "14.3.3 Deductions: The Statement shall show the deductions for retention money, recovery of "
+                  "advance payments and statutory taxes, each as a separate line item."),
+        ],
+        [
+            ("p", "Sub-Clause 14.6 Issue of Interim Payment Certificates: The Engineer shall, within 28 days after "
+                  "receiving a Statement and supporting documents, issue to the Employer an Interim Payment "
+                  "Certificate which shall state the amount which the Engineer fairly determines to be due."),
+            ("p", withholding),
+            ("p", filler),
+            ("p", filler.replace("The Engineer may", "Where a deduction is disputed, the Engineer may")),
+            ("p", "Any amount withheld under this Sub-Clause shall be shown separately in the Interim Payment "
+                  "Certificate together with the reasons for withholding, so that the Contractor can rectify the "
+                  "work or obligation concerned. " * 3),
+        ],
+        [
+            ("p", "If the Engineer does not issue the Interim Payment Certificate within the period stated in "
+                  "Sub-Clause 14.6, the Contractor shall be entitled to receive financing charges at 2% above the "
+                  "bank rate on the amount due, compounded monthly, for the period of delay."),
+            ("h2", "Clause 17 Care of the Works and Indemnities"),
+            ("p", "Sub-Clause 17.2 Liability for Care of the Works: The Contractor shall take full responsibility "
+                  "for the care of the Works and Goods from the Commencement Date until the Taking-Over Certificate "
+                  "is issued for the Works."),
+            ("p", "17.2.1 Loss or damage: If any loss or damage happens to the Works, Goods or Contractor's "
+                  "Documents during this period, the Contractor shall rectify the loss or damage at the "
+                  "Contractor's risk and cost, so that the Works conform with the Contract."),
+            ("p", "17.2.2 Exceptions: Sub-Clause 17.2.1 shall not apply to loss or damage caused by any of the "
+                  "Employer's Risks listed in Sub-Clause 17.3."),
+            ("p", "2.5 m wide inspection walkways shall be kept clear around stockpiles and plant at all times."),
+            ("h1", "PART II PARTICULAR CONDITIONS"),
+            ("h2", "Clause 1 Definitions"),
+            ("p", "1.1 Employer: Employer means the National Highways Authority, acting through its Project Director "
+                  "for the NH-48 Widening Project."),
+        ],
+        [
+            ("p", "1.2 Engineer: Engineer means M/s RoadTech Consultants Pvt. Ltd., appointed by the Employer as "
+                  "the Authority's Engineer for Package II."),
+            ("p", "1.3 Site: Site means the land handed over to the Contractor between Km 25+000 and Km 52+500, "
+                  "including borrow areas designated in the Contract."),
+        ],
+    ])
+
+    spec = seed_dir / "specification_section_300.pdf"
+    _make_structured_pdf(spec, "Specifications for Road and Bridge Works (MoRTH, adapted)  |  Section 300", [
+        [
+            ("title", "SPECIFICATIONS FOR ROAD AND BRIDGE WORKS"),
+            ("h1", "Section 300 Earthwork, Erosion Control and Drainage"),
+            ("h2", "301 Clearing and Grubbing"),
+            ("p", "301.1 Scope: This work shall consist of cutting, removing and disposing of all materials such "
+                  "as trees, bushes, shrubs, stumps, roots, grass and rubbish from the area of road land."),
+            ("p", "301.3 Construction Operations: The following requirements apply to clearing within the road land:"),
+            ("p", "301.3.1 Trees with a girth of 300 mm or more shall be removed only with the written approval "
+                  "of the Engineer, and the timber shall remain the property of the Employer."),
+            ("p", "301.3.2 Stumps and roots shall be removed to a depth of at least 600 mm below the existing "
+                  "ground surface, and the holes back-filled with suitable material compacted in layers."),
+        ],
+        [
+            ("h2", "309 Surface Drainage"),
+            ("p", "309.1 Scope: This work shall consist of constructing side drains, catch water drains and "
+                  "outfalls to carry surface water away from the roadway."),
+            ("p", "309.3 Construction Operations: Side drains shall be constructed as follows:"),
+            ("p", "309.3.1 Side drains shall have a minimum longitudinal gradient of 1 in 500 and shall discharge "
+                  "into a natural watercourse or an approved outfall."),
+            ("p", "309.3.2 Lined drains shall be built with cement concrete of grade not lower than M15 to the "
+                  "dimensions given in Table 300-4."),
+            ("table", ("Table 300-4 Minimum Dimensions of Side Drains", [
+                ["Drain Type", "Bottom Width", "Depth", "Side Slope"],
+                ["Unlined trapezoidal", "600 mm", "600 mm", "1 in 1.5"],
+                ["Lined trapezoidal", "450 mm", "500 mm", "1 in 1"],
+                ["Lined rectangular", "400 mm", "450 mm", "Vertical"],
+            ])),
+        ],
+    ])
+
+    return [
+        {"title": "General Conditions of Contract", "doc_type": "contract", "path": gcc,
+         "date_of_issue": "2024-01-05", "effective_date": "2024-01-15", "package": "all",
+         "amends": None, "amends_clause": None},
+        {"title": "Specification Section 300 - Earthwork", "doc_type": "specification", "path": spec,
+         "date_of_issue": "2024-01-12", "effective_date": "2024-01-20", "package": "all",
+         "amends": None, "amends_clause": None},
+    ]
+
+
+def generate_sample_pdfs(seed_dir: Path) -> List[dict]:
+    """Write the sample PDFs into seed_dir and return their document specs (upload order)."""
     seed_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Contract Conditions
@@ -444,46 +590,26 @@ def seed_sample_documents(db_path=None, upload_dir: Path = UPLOAD_DIR) -> None:
         ],
     )
 
-    # Insert into DB and index each document synchronously during startup seed
-    def register(
-        title: str,
-        doc_type: str,
-        path: Path,
-        issue: str,
-        eff: str,
-        pkg: str = "all",
-        amends_doc_id=None,
-        amends_clause=None,
-    ) -> int:
-        with db_session(db_path) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO documents (
-                    title, doc_type, filename, file_path, date_of_issue, effective_date,
-                    package, amends_doc_id, amends_clause, version, is_active, status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'queued')
-                """,
-                (title, doc_type, path.name, str(path), issue, eff, pkg, amends_doc_id, amends_clause),
-            )
-            doc_id = cur.lastrowid
-        index_document_sync(doc_id, db_path=db_path)
-        return doc_id
+    def spec(title, doc_type, path, issue, eff, pkg="all", amends=None, clause=None):
+        return {"title": title, "doc_type": doc_type, "path": path, "date_of_issue": issue,
+                "effective_date": eff, "package": pkg, "amends": amends, "amends_clause": clause}
 
-    contract_id = register("Contract Conditions", "contract", contract_pdf, "2024-01-10", "2024-01-15")
-    specs_id = register("Technical Specifications", "specification", specs_pdf, "2024-01-15", "2024-01-20")
-    register("Quality Control Manual", "quality_manual", qc_pdf, "2024-01-25", "2024-02-01")
-
-    register("Circular 01 - Retention Money Amendment", "circular", circ1_pdf, "2024-05-20", "2024-06-01", "all", contract_id, "4.12.3")
-    register("Circular 02 - DBM Temperature Amendment", "circular", circ2_pdf, "2024-06-25", "2024-07-01", "all", specs_id, "505.4")
-    register("Circular 03 - EOT Notice Amendment", "circular", circ3_pdf, "2024-08-05", "2024-08-15", "all", contract_id, "8.4.2")
-    register("Circular 04 - DLP Extension Amendment", "circular", circ4_pdf, "2024-08-22", "2024-09-01", "all", contract_id, "10.1.5")
-    register("Circular 05 - WMM Compaction Amendment", "circular", circ5_pdf, "2024-09-20", "2024-10-01", "all", specs_id, "406.3")
-    register("Circular 06 - Retention Money 2025 Amendment", "circular", circ6_pdf, "2025-01-05", "2025-01-15", "all", contract_id, "4.12.3")
-
-    register("MoM 01 - PKG-1 Land & Utility Review", "mom", mom1_pdf, "2024-09-10", "2024-09-10", "PKG-1")
-    register("MoM 02 - PKG-2 Bridge & Borrow Review", "mom", mom2_pdf, "2024-09-18", "2024-09-18", "PKG-2")
-    register("MoM 03 - Monsoon Preparedness", "mom", mom3_pdf, "2024-06-15", "2024-06-15", "all")
-    register("MoM 04 - Work Zone Safety Review", "mom", mom4_pdf, "2024-07-12", "2024-07-12", "all")
-    register("MoM 05 - Highway Traffic Audit", "mom", mom5_pdf, "2024-10-18", "2024-10-18", "all")
-    register("Scanned Site Directives (OCR)", "mom", scanned_pdf, "2024-11-05", "2024-11-05", "all")
+    contract, specs_title = "Contract Conditions", "Technical Specifications"
+    return [
+        spec(contract, "contract", contract_pdf, "2024-01-10", "2024-01-15"),
+        spec(specs_title, "specification", specs_pdf, "2024-01-15", "2024-01-20"),
+        spec("Quality Control Manual", "quality_manual", qc_pdf, "2024-01-25", "2024-02-01"),
+        spec("Circular 01 - Retention Money Amendment", "circular", circ1_pdf, "2024-05-20", "2024-06-01", "all", contract, "4.12.3"),
+        spec("Circular 02 - DBM Temperature Amendment", "circular", circ2_pdf, "2024-06-25", "2024-07-01", "all", specs_title, "505.4"),
+        spec("Circular 03 - EOT Notice Amendment", "circular", circ3_pdf, "2024-08-05", "2024-08-15", "all", contract, "8.4.2"),
+        spec("Circular 04 - DLP Extension Amendment", "circular", circ4_pdf, "2024-08-22", "2024-09-01", "all", contract, "10.1.5"),
+        spec("Circular 05 - WMM Compaction Amendment", "circular", circ5_pdf, "2024-09-20", "2024-10-01", "all", specs_title, "406.3"),
+        spec("Circular 06 - Retention Money 2025 Amendment", "circular", circ6_pdf, "2025-01-05", "2025-01-15", "all", contract, "4.12.3"),
+        spec("MoM 01 - PKG-1 Land & Utility Review", "mom", mom1_pdf, "2024-09-10", "2024-09-10", "PKG-1"),
+        spec("MoM 02 - PKG-2 Bridge & Borrow Review", "mom", mom2_pdf, "2024-09-18", "2024-09-18", "PKG-2"),
+        spec("MoM 03 - Monsoon Preparedness", "mom", mom3_pdf, "2024-06-15", "2024-06-15", "all"),
+        spec("MoM 04 - Work Zone Safety Review", "mom", mom4_pdf, "2024-07-12", "2024-07-12", "all"),
+        spec("MoM 05 - Highway Traffic Audit", "mom", mom5_pdf, "2024-10-18", "2024-10-18", "all"),
+        spec("Scanned Site Directives (OCR)", "mom", scanned_pdf, "2024-11-05", "2024-11-05", "all"),
+        *generate_legal_samples(seed_dir),
+    ]

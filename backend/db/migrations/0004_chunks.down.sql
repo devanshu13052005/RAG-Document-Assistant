@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS chunk_terms;
+DROP TABLE IF EXISTS chunks;

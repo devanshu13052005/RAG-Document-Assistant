@@ -175,5 +175,54 @@
     "expected_doc": "Scanned Site Directives (OCR)",
     "expected_page": 2,
     "user": "headoffice"
+  },
+  {
+    "id": 26,
+    "question": "What does Sub-Clause 14.3 of the General Conditions of Contract say about interim payment applications?",
+    "expected_doc": "General Conditions of Contract",
+    "expected_page": 1,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 27,
+    "question": "Which documents must accompany the Contractor's monthly Statement for interim payment?",
+    "expected_doc": "General Conditions of Contract",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 28,
+    "question": "What financing charges apply if the Engineer issues the Interim Payment Certificate late?",
+    "expected_doc": "General Conditions of Contract",
+    "expected_page": 3,
+    "user": "headoffice"
+  },
+  {
+    "id": 29,
+    "question": "Under liability for care of the works, who rectifies loss or damage and at whose cost?",
+    "expected_doc": "General Conditions of Contract",
+    "expected_page": 3,
+    "user": "eng_pkg1"
+  },
+  {
+    "id": 30,
+    "question": "Who is the Engineer appointed for Package II under the Particular Conditions?",
+    "expected_doc": "General Conditions of Contract",
+    "expected_page": 4,
+    "user": "headoffice"
+  },
+  {
+    "id": 31,
+    "question": "To what depth must stumps and roots be removed during clearing and grubbing?",
+    "expected_doc": "Specification Section 300 - Earthwork",
+    "expected_page": 1,
+    "user": "eng_pkg2"
+  },
+  {
+    "id": 32,
+    "question": "What is the minimum depth of an unlined trapezoidal side drain?",
+    "expected_doc": "Specification Section 300 - Earthwork",
+    "expected_page": 2,
+    "user": "headoffice"
   }
 ]

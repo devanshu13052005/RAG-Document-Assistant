@@ -1,10 +1,9 @@
 import React from "react";
-import { BarChart3, FileText, MessageSquare, Plus, ShieldCheck } from "lucide-react";
+import { BarChart3, FileText, LogOut, MessageSquare, Plus, ShieldCheck, Users } from "lucide-react";
 
 export default function Sidebar({
-  users,
   currentUser,
-  onSelectUser,
+  onLogout,
   activeTab,
   onSelectTab,
   conversations,
@@ -12,9 +11,9 @@ export default function Sidebar({
   onSelectConv,
   onNewChat,
 }) {
-  const pkgLabel = currentUser?.packages?.includes("*")
+  const pkgLabel = ["admin", "head_office"].includes(currentUser?.role)
     ? "All Packages"
-    : (currentUser?.packages || []).join(", ");
+    : (currentUser?.packages || []).join(", ") || "No packages";
 
   return (
     <aside className="w-72 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 shrink-0">
@@ -26,30 +25,27 @@ export default function Sidebar({
         <p className="text-xs text-slate-400 mt-1">Cited Project Document Assistant</p>
       </div>
 
-      {/* Role / User switcher */}
+      {/* Signed-in user */}
       <div className="p-3 border-b border-slate-800 bg-slate-900/60">
-        <label className="block text-[11px] uppercase tracking-wider text-slate-400 mb-1.5">
-          Active User (Access Control)
-        </label>
-        <select
-          className="w-full bg-slate-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-amber-400"
-          value={currentUser?.username || ""}
-          onChange={(e) => onSelectUser(e.target.value)}
-        >
-          {users.map((u) => (
-            <option key={u.username} value={u.username}>
-              {u.name}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-slate-100 truncate">{currentUser?.display_name}</div>
+            <div className="text-[11px] text-slate-400 truncate">@{currentUser?.username}</div>
+          </div>
+          <button
+            onClick={onLogout}
+            title="Sign out"
+            className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
+        </div>
         {currentUser && (
           <div className="mt-2 flex items-center justify-between text-xs">
             <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 capitalize">
               {currentUser.role.replace("_", " ")}
             </span>
-            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium">
-              {pkgLabel}
-            </span>
+            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium">{pkgLabel}</span>
           </div>
         )}
       </div>
@@ -77,6 +73,18 @@ export default function Sidebar({
           <FileText className="w-4 h-4" />
           {currentUser?.role === "admin" ? "Manage Documents" : "Accessible Documents"}
         </button>
+
+        {currentUser?.role === "admin" && (
+          <button
+            onClick={() => onSelectTab("users")}
+            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition ${
+              activeTab === "users" ? "bg-amber-500 text-slate-950 font-medium" : "text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            Users & Access
+          </button>
+        )}
 
         {currentUser?.role === "admin" && (
           <button

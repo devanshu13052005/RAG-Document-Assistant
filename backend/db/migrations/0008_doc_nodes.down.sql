@@ -1,0 +1,11 @@
+DROP TABLE IF EXISTS doc_nodes;
+DROP INDEX IF EXISTS chunks_node_numbers_idx;
+DROP INDEX IF EXISTS chunks_node_idx;
+ALTER TABLE IF EXISTS chunks
+    DROP CONSTRAINT IF EXISTS chunks_part_range,
+    DROP COLUMN IF EXISTS part_count,
+    DROP COLUMN IF EXISTS part_no,
+    DROP COLUMN IF EXISTS heading_path,
+    DROP COLUMN IF EXISTS node_numbers,
+    DROP COLUMN IF EXISTS node_number,
+    DROP COLUMN IF EXISTS node_ord;
